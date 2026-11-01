@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
 <title>가계부</title>
 <link rel="manifest" href="/manifest.json" />
+<link rel="icon" href="/icon-192.png" type="image/png" />
+<link rel="apple-touch-icon" href="/icon-192.png" />
 <meta name="theme-color" content="#4338CA" />
 <style>
   @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css');
@@ -97,6 +99,20 @@ function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp
 
 // ---------------- 입력 중이던 내용 임시 저장 (앱 전환/새로고침 대비) ----------------
 const DRAFT_KEY = "ledger_expense_draft";
+// 태그 선택 등으로 재렌더링하기 직전, 폼에 입력 중이던 값을 잃지 않도록 state에 반영
+function syncFormIntoModalData() {
+  const form = document.getElementById("expense-form");
+  if (!form || !state.modal || state.modal.type !== "expense") return;
+  const fd = new FormData(form);
+  state.modal.data.title = fd.get("title") ?? state.modal.data.title;
+  const amountRaw = String(fd.get("amount") || "").replace(/[^0-9]/g, "");
+  if (amountRaw) state.modal.data.amount = amountRaw;
+  state.modal.data.account_id = fd.get("account_id") || state.modal.data.account_id;
+  state.modal.data.date = fd.get("date") || state.modal.data.date;
+  state.modal.data.memo = fd.get("memo") ?? state.modal.data.memo;
+  state.modal.data.is_regret = fd.get("is_regret") === "on";
+}
+
 function saveDraftFromForm(form) {
   const fd = new FormData(form);
   const draft = {
@@ -124,6 +140,10 @@ const state = {
   authMode: "login",
   authError: "",
   accounts: [], tags: [], expenses: [],
+  budgets: [], plans: [], planningReady: false, planningError: "",
+  regretPeriod: "all", regretTagId: "all",
+  regretStart: fmtDate(new Date(new Date().getFullYear(), new Date().getMonth(), 1)),
+  regretEnd: fmtDate(new Date()),
   cursor: new Date(),
   tab: "dashboard",
   groupBy: "account",
@@ -136,14 +156,20 @@ const root = document.getElementById("app");
 
 // ---------------- 데이터 로딩 ----------------
 async function loadAll() {
-  const [{ data: accounts }, { data: tags }, { data: expenses }] = await Promise.all([
+  const [accountResult, tagResult, expenseResult, budgetResult, planResult] = await Promise.all([
     supabase.from("accounts").select("*").order("created_at"),
     supabase.from("tags").select("*").order("created_at"),
     supabase.from("expenses").select("*").order("date", { ascending: false }),
+    supabase.from("account_budgets").select("*"),
+    supabase.from("planned_expenses").select("*").order("planned_date"),
   ]);
-  state.accounts = accounts || [];
-  state.tags = tags || [];
-  state.expenses = expenses || [];
+  state.accounts = accountResult.data || [];
+  state.tags = tagResult.data || [];
+  state.expenses = expenseResult.data || [];
+  state.budgets = budgetResult.data || [];
+  state.plans = planResult.data || [];
+  state.planningReady = !budgetResult.error && !planResult.error;
+  state.planningError = [budgetResult.error?.message, planResult.error?.message].filter(Boolean).join(" / ");
   if (state.accounts.length === 0) await seedDefaults();
 }
 
@@ -188,10 +214,35 @@ function getMonthData() {
   return { year, month, monthExpenses, accountById, tagById, monthTotal, accountTotals, tagTotals, dailyTotals, overspendThreshold };
 }
 
+function tagMatchesExpense(expense, tagId) {
+  const ids = expense.tag_ids || [];
+  if (ids.includes(tagId)) return true;
+  const selected = state.tags.find((t) => t.id === tagId);
+  return !!selected && !selected.parent_id && state.tags.some((t) => t.parent_id === tagId && ids.includes(t.id));
+}
+function getTagTotal(tagId, expenses) {
+  // 상위 태그와 하위 태그를 함께 지정한 한 건은 중복 계산하지 않음.
+  return expenses.filter((e) => tagMatchesExpense(e, tagId)).reduce((sum,e) => sum + Number(e.amount), 0);
+}
 function getFilteredExpenses(monthExpenses) {
   if (state.filterId === "all") return monthExpenses;
   if (state.groupBy === "account") return monthExpenses.filter((e) => e.account_id === state.filterId);
-  return monthExpenses.filter((e) => (e.tag_ids || []).includes(state.filterId));
+  return monthExpenses.filter((e) => tagMatchesExpense(e, state.filterId));
+}
+function getAccountBudget(accountId, md) {
+  const month = `${md.year}-${String(md.month + 1).padStart(2,"0")}-01`;
+  return state.budgets.find((b) => b.account_id === accountId && b.month === month) || null;
+}
+function getMonthPlans(accountId, md) {
+  const target = `${md.year}-${String(md.month + 1).padStart(2,"0")}`;
+  return state.plans.filter((p) => p.account_id === accountId && p.planned_date?.slice(0,7) === target)
+    .sort((a,b) => a.planned_date.localeCompare(b.planned_date));
+}
+function getDefaultPlanDate() {
+  const md = getMonthData();
+  const today = new Date();
+  const day = (today.getFullYear() === md.year && today.getMonth() === md.month) ? today.getDate() : 1;
+  return fmtDate(new Date(md.year, md.month, day));
 }
 
 // ---------------- 렌더링 ----------------
@@ -255,7 +306,7 @@ function renderApp() {
   if (state.tab === "dashboard") body = renderDashboard(md);
   else if (state.tab === "calendar") body = renderCalendar(md);
   else if (state.tab === "list") body = renderList(md);
-  else body = renderRegretTab();
+  else body = renderRegretTab(md);
 
   return `
     <div style="padding-top:20px;display:flex;align-items:flex-end;justify-content:space-between;gap:6px;">
@@ -292,7 +343,10 @@ function renderApp() {
 function renderDashboard(md) {
   const maxAcc = Math.max(1, ...md.accountTotals.map((a) => a.total));
   const topAccount = md.accountTotals[0];
-  const topTag = md.tagTotals[0];
+  const parentTags = state.tags.filter((t) => !t.parent_id)
+    .map((t) => ({ ...t, total: getTagTotal(t.id, md.monthExpenses) }))
+    .sort((a,b) => b.total - a.total);
+  const topTag = parentTags[0];
   return `
     <div style="margin-top:8px;padding-bottom:20px;border-bottom:1px solid var(--border);">
       <div style="font-size:11.5px;color:var(--muted);font-weight:700;">이번 달 총 지출</div>
@@ -304,17 +358,80 @@ function renderDashboard(md) {
       <span style="width:4px;height:16px;background:var(--brand);border-radius:2px;"></span>
       <h2 style="font-size:14px;font-weight:800;margin:0;">계좌별 지출 현황</h2>
     </div>
-    ${md.accountTotals.map((a) => `
+    ${!state.planningReady ? `<div class="card" style="font-size:11.5px;color:var(--warn);line-height:1.6;">
+      예산·계획 지출을 저장하려면 함께 제공한 <b>supabase-budget-plans.sql</b>을 Supabase SQL Editor에서 먼저 실행해 주세요.
+    </div>` : ""}
+    ${md.accountTotals.map((a) => {
+      const budget = getAccountBudget(a.id, md);
+      const budgetAmount = budget ? Number(budget.amount) : null;
+      const remaining = budgetAmount === null ? null : budgetAmount - a.total;
+      const plans = getMonthPlans(a.id, md);
+      const plannedTotal = plans.reduce((sum,p) => sum + Number(p.amount), 0);
+      const barLimit = budgetAmount !== null && budgetAmount > 0 ? budgetAmount : maxAcc;
+      const barWidth = Math.min(100, (a.total / barLimit) * 100);
+      return `
       <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           ${badge(a.color, a.name)}
           <span class="mono" style="font-weight:800;font-size:15px;">₩${won(a.total)}</span>
         </div>
         <div style="margin-top:8px;height:7px;background:var(--surface2);border-radius:4px;overflow:hidden;">
-          <div style="width:${(a.total/maxAcc)*100}%;height:100%;background:${a.color};border-radius:4px;"></div>
+          <div style="width:${barWidth}%;height:100%;background:${remaining !== null && remaining < 0 ? "var(--warn)" : a.color};border-radius:4px;"></div>
         </div>
-      </div>
-    `).join("") || emptyNote("등록된 계좌가 없어요.")}
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px;">
+          <span style="font-size:11.5px;color:var(--muted);font-weight:600;">예산 ${budgetAmount === null ? "미설정" : `₩${won(budgetAmount)}`}</span>
+          <button type="button" class="btn-outline" data-action="open-budget" data-id="${a.id}" ${!state.planningReady?"disabled":""}>${budget ? "예산 수정" : "예산 설정"}</button>
+        </div>
+        ${budgetAmount !== null ? `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:7px;gap:8px;">
+            <span style="font-size:11.5px;color:var(--muted);font-weight:600;">사용 ₩${won(a.total)}</span>
+            <span class="mono" style="font-size:12px;font-weight:800;color:${remaining < 0 ? "var(--warn)" : "var(--positive)"};">남은 ₩${won(remaining)}</span>
+          </div>
+        ` : ""}
+        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <span style="font-size:11.5px;color:var(--muted);font-weight:700;">계획 지출 ₩${won(plannedTotal)}</span>
+            <button class="btn-outline" type="button" data-action="open-plan" data-id="${a.id}" ${!state.planningReady?"disabled":""}>+ 계획 추가</button>
+          </div>
+          ${budgetAmount !== null && plannedTotal > 0 ? `<div style="margin-top:6px;font-size:11px;color:var(--muted);font-weight:600;">계획 반영 잔액 <b class="mono" style="color:${remaining-plannedTotal < 0 ? "var(--warn)" : "var(--text)"};">₩${won(remaining-plannedTotal)}</b></div>` : ""}
+          ${plans.map((p) => `
+            <button data-action="open-plan-edit" data-id="${p.id}" style="width:100%;display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:7px;">
+              <span class="truncate" style="font-size:11.5px;font-weight:600;">${esc(p.planned_date.slice(5).replace("-","/"))} · ${esc(p.title)}</span>
+              <span class="mono" style="font-size:11.5px;font-weight:800;flex-shrink:0;">₩${won(p.amount)}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>`;
+    }).join("") || emptyNote("등록된 계좌가 없어요.")}
+
+    <div style="display:flex;align-items:center;gap:8px;margin:28px 0 12px;">
+      <span style="width:4px;height:16px;background:var(--brand);border-radius:2px;"></span>
+      <h2 style="font-size:14px;font-weight:800;margin:0;">태그별 지출 현황</h2>
+    </div>
+    ${parentTags.map((t) => {
+      const children = state.tags.filter((c) => c.parent_id === t.id);
+      const pct = md.monthTotal > 0 ? Math.min(100, t.total / md.monthTotal * 100) : 0;
+      return `
+        <div class="card">
+          <button type="button" data-action="navigate-tag" data-id="${t.id}" style="display:flex;justify-content:space-between;align-items:center;width:100%;border:0;background:none;padding:0;text-align:left;gap:8px;">
+            ${badge(t.color,t.name)}
+            <span class="mono" style="font-weight:800;font-size:15px;">₩${won(t.total)}</span>
+          </button>
+          <div style="margin-top:8px;height:7px;background:var(--surface2);border-radius:4px;overflow:hidden;">
+            <div style="width:${pct}%;height:100%;background:${t.color};border-radius:4px;"></div>
+          </div>
+          ${children.length ? `
+            <div style="margin-top:10px;">
+              ${children.map((c) => `
+                <button data-action="navigate-tag" data-id="${c.id}" type="button" style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:7px 0;text-align:left;background:none;border:0;border-top:1px solid var(--border);">
+                  <span class="truncate" style="font-size:11.5px;color:var(--muted);font-weight:600;">↳ ${esc(c.name)}</span>
+                  <span class="mono" style="font-size:12px;font-weight:700;">₩${won(getTagTotal(c.id, md.monthExpenses))}</span>
+                </button>
+              `).join("")}
+            </div>` : ""}
+        </div>`;
+    }).join("") || emptyNote("등록된 태그가 없어요.")}
+    <div style="font-size:11px;color:var(--muted);margin-top:3px;">한 지출에 서로 다른 태그를 여러 개 지정하면 각 태그에 모두 집계돼요.</div>
 
     ${topAccount && topAccount.total > 0 ? `
       <div style="display:flex;align-items:center;gap:8px;margin:28px 0 12px;">
@@ -455,13 +572,39 @@ function renderCalendar(md) {
 
 function renderList(md) {
   const filtered = getFilteredExpenses(md.monthExpenses);
-  const totals = state.groupBy === "account" ? md.accountTotals : md.tagTotals.filter((t) => !t.parent_id).map((t) => ({
-    ...t,
-    total: t.total + md.tagTotals.filter((c) => c.parent_id === t.id).reduce((s, c) => s + c.total, 0),
+  const totals = state.groupBy === "account" ? md.accountTotals : state.tags.filter((t) => !t.parent_id).map((t) => ({
+    ...t, total: getTagTotal(t.id, md.monthExpenses),
   }));
   const sorted = [...filtered].sort((a,b) => b.date.localeCompare(a.date));
+  const selected = state.groupBy === "account"
+    ? state.accounts.find((a) => a.id === state.filterId)
+    : state.tags.find((t) => t.id === state.filterId);
+  const children = state.groupBy === "tag" && selected && !selected.parent_id
+    ? state.tags.filter((t) => t.parent_id === selected.id) : [];
+  const total = filtered.reduce((sum,e) => sum + Number(e.amount), 0);
   return `
     ${filterBar()}
+    <div style="margin:8px 0 14px;padding:0 0 16px;border-bottom:1px solid var(--border);">
+      <div style="font-size:11.5px;color:var(--muted);font-weight:700;">${selected ? `${esc(selected.name)} 지출 합계` : "전체 지출 합계"}</div>
+      <div class="mono" style="font-size:26px;font-weight:800;margin-top:5px;color:var(--brand);letter-spacing:-.02em;">₩${won(total)}</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:3px;font-weight:600;">${filtered.length}건 · ${md.year}년 ${md.month+1}월</div>
+      ${children.length ? `
+        <div class="card" style="margin-top:12px;margin-bottom:0;padding:12px 15px;">
+          <div style="font-size:11.5px;color:var(--muted);font-weight:800;margin-bottom:4px;">하위 태그별 지출</div>
+          ${children.map((c) => `
+            <button data-action="set-filter-direct" data-id="${c.id}" style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 0;border:0;background:none;text-align:left;border-bottom:1px solid var(--border);">
+              ${badge(c.color,c.name)}
+              <span class="mono" style="font-size:13px;font-weight:800;">₩${won(getTagTotal(c.id, md.monthExpenses))}</span>
+            </button>
+          `).join("")}
+          ${(() => {
+            const alone = filtered.filter((e) => (e.tag_ids||[]).includes(selected.id) && !children.some((c) => (e.tag_ids||[]).includes(c.id)));
+            const amt = alone.reduce((sum,e) => sum + Number(e.amount), 0);
+            return amt > 0 ? `<div style="display:flex;justify-content:space-between;gap:8px;padding:9px 0 2px;font-size:11.5px;color:var(--muted);font-weight:600;"><span>상위 태그만 지정</span><span class="mono">₩${won(amt)}</span></div>` : "";
+          })()}
+          <div style="font-size:10.5px;color:var(--muted);margin-top:7px;">한 지출에 하위 태그가 여러 개 있으면 하위 항목별 합계는 중복될 수 있어요.</div>
+        </div>` : ""}
+    </div>
     ${state.filterId === "all" ? `
       <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:10px;">
         ${totals.map((t) => `
@@ -488,30 +631,74 @@ function renderList(md) {
             <span class="mono" style="font-size:16px;font-weight:800;flex-shrink:0;margin-left:8px;">₩${won(e.amount)}</span>
           </div>
         </button>
-      `).join("") || emptyNote("이번 달 지출 내역이 없어요.")}
+      `).join("") || emptyNote("이번 달 해당 지출 내역이 없어요.")}
     </div>
   `;
 }
 
-function renderRegretTab() {
-  const items = state.expenses.filter(Boolean).filter((e) => e.is_regret).sort((a,b) => b.date.localeCompare(a.date));
+function renderRegretTab(md) {
+  const monthStart = fmtDate(new Date(md.year,md.month,1));
+  const nextMonthStart = fmtDate(new Date(md.year,md.month+1,1));
+  const prevMonthStart = fmtDate(new Date(md.year,md.month-1,1));
+  const items = state.expenses.filter(Boolean).filter((e) => {
+    if (!e.is_regret) return false;
+    if (state.regretTagId !== "all" && !tagMatchesExpense(e,state.regretTagId)) return false;
+    if (state.regretPeriod === "month" && (e.date < monthStart || e.date >= nextMonthStart)) return false;
+    if (state.regretPeriod === "previous" && (e.date < prevMonthStart || e.date >= monthStart)) return false;
+    if (state.regretPeriod === "custom" && ((state.regretStart && e.date < state.regretStart) || (state.regretEnd && e.date > state.regretEnd))) return false;
+    return true;
+  }).sort((a,b) => b.date.localeCompare(a.date));
   const total = items.reduce((s,e) => s + Number(e.amount), 0);
+  const accounts = Object.fromEntries(state.accounts.map((a)=>[a.id,a]));
+  const tags = Object.fromEntries(state.tags.map((t)=>[t.id,t]));
   return `
+    <div style="display:flex;gap:8px;margin:12px 0 8px;">
+      <div style="flex:1;min-width:0;">
+        <div class="field-label">기간</div>
+        <select class="input" data-action="regret-period" style="font-size:12px;padding:8px;">
+          <option value="all" ${state.regretPeriod==="all"?"selected":""}>전체 기간</option>
+          <option value="month" ${state.regretPeriod==="month"?"selected":""}>선택한 달</option>
+          <option value="previous" ${state.regretPeriod==="previous"?"selected":""}>선택한 달의 전달</option>
+          <option value="custom" ${state.regretPeriod==="custom"?"selected":""}>직접 설정</option>
+        </select>
+      </div>
+      <div style="flex:1;min-width:0;">
+        <div class="field-label">태그</div>
+        <select class="input" data-action="regret-tag" style="font-size:12px;padding:8px;">
+          <option value="all">전체 태그</option>
+          ${state.tags.filter((t)=>!t.parent_id).map((t)=> `
+            <option value="${t.id}" ${state.regretTagId===t.id?"selected":""}>${esc(t.name)}</option>
+            ${state.tags.filter((c)=>c.parent_id===t.id).map((c)=>`<option value="${c.id}" ${state.regretTagId===c.id?"selected":""}>↳ ${esc(c.name)}</option>`).join("")}
+          `).join("")}
+        </select>
+      </div>
+    </div>
+    ${state.regretPeriod === "custom" ? `
+      <div style="display:flex;gap:8px;margin:0 0 10px;">
+        <div style="flex:1;min-width:0;"><div class="field-label">시작일</div><input class="input" type="date" data-action="regret-start" value="${esc(state.regretStart)}" style="font-size:12px;padding:8px;"></div>
+        <div style="flex:1;min-width:0;"><div class="field-label">종료일</div><input class="input" type="date" data-action="regret-end" value="${esc(state.regretEnd)}" style="font-size:12px;padding:8px;"></div>
+      </div>` : ""}
     <div style="margin-top:8px;padding-bottom:20px;border-bottom:1px solid var(--border);">
       <div style="font-size:11.5px;color:var(--muted);font-weight:700;">불만족 지출 합계</div>
       <div class="mono" style="font-size:34px;font-weight:800;margin-top:6px;color:var(--warn);letter-spacing:-.02em;">₩${won(total)}</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-weight:600;">${items.length}건 · 전체 기간</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-weight:600;">${items.length}건 · ${state.regretPeriod==="all"?"전체 기간":state.regretPeriod==="month"?`${md.year}년 ${md.month+1}월`:state.regretPeriod==="previous"?"전달":"설정한 기간"}</div>
     </div>
     <div style="margin-top:16px;">
       ${items.map((e) => `
-        <button class="card" data-action="open-edit" data-id="${e.id}" style="display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;">
-          <div style="min-width:0;">
-            <div class="truncate" style="font-size:15px;font-weight:700;">${esc(e.title)}</div>
-            <div style="font-size:11px;color:var(--muted);font-weight:600;margin-top:3px;">${e.date}</div>
+        <button class="card" data-action="open-edit" data-id="${e.id}" style="display:block;width:100%;text-align:left;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+            <div style="min-width:0;">
+              <div class="truncate" style="font-size:15px;font-weight:700;">${esc(e.title)}</div>
+              <div style="font-size:11px;color:var(--muted);font-weight:600;margin-top:3px;">${e.date}</div>
+              <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap;">
+                ${badge(accounts[e.account_id]?.color || "#999",accounts[e.account_id]?.name || "-")}
+                ${(e.tag_ids||[]).map((tid)=> tags[tid]?badge(tags[tid].color,tags[tid].name):"").join("")}
+              </div>
+            </div>
+            <span class="mono" style="font-size:16px;font-weight:800;color:var(--warn);flex-shrink:0;margin-left:8px;">₩${won(e.amount)}</span>
           </div>
-          <span class="mono" style="font-size:16px;font-weight:800;color:var(--warn);flex-shrink:0;margin-left:8px;">₩${won(e.amount)}</span>
         </button>
-      `).join("") || emptyNote("아직 불만족 표시한 지출이 없어요. 지출 수정 화면에서 '불만족'을 체크해보세요.")}
+      `).join("") || emptyNote("해당 기간·태그의 불만족 지출이 없어요.")}
     </div>
   `;
 }
@@ -521,6 +708,8 @@ function renderModal(md) {
   if (state.modal.type === "expense") return renderExpenseModal(state.modal.data);
   if (state.modal.type === "manage") return renderManageModal();
   if (state.modal.type === "day") return renderDayModal(state.modal, md);
+  if (state.modal.type === "budget") return renderBudgetModal(state.modal, md);
+  if (state.modal.type === "plan") return renderPlanModal(state.modal);
   return "";
 }
 
@@ -609,7 +798,7 @@ function renderExpenseModal(data) {
   const isNew = !data.id;
   const amountDisplay = data.amount ? Number(data.amount).toLocaleString("ko-KR") : "";
   return `
-    <div class="modal-backdrop" data-action="close-modal">
+    <div class="modal-backdrop">
       <div class="modal-sheet" onclick="event.stopPropagation()">
         <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
           <h2 style="font-size:18px;font-weight:800;margin:0;">${isNew?"지출 추가":"지출 수정"}</h2>
@@ -710,6 +899,56 @@ function renderManageModal() {
   `;
 }
 
+function renderBudgetModal(modal, md) {
+  const account = state.accounts.find((a) => a.id === modal.accountId);
+  const current = getAccountBudget(modal.accountId, md);
+  return `
+    <div class="modal-backdrop" data-action="close-modal">
+      <div class="modal-sheet" onclick="event.stopPropagation()">
+        <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
+          <h2 style="font-size:18px;font-weight:800;margin:0;">월 예산 설정</h2>
+          <button data-action="close-modal" style="background:none;border:none;color:var(--muted);font-size:16px;">✕</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:14px;font-weight:600;">${esc(account?.name || "-")} · ${md.year}년 ${md.month+1}월</div>
+        <form id="budget-form" style="display:flex;flex-direction:column;gap:12px;">
+          <div><div class="field-label">월 예산 (원)</div><input class="input mono" type="text" inputmode="numeric" name="amount" required placeholder="예: 300,000" value="${current?won(current.amount):""}"></div>
+          <div style="display:flex;gap:8px;margin-top:6px;">
+            ${current ? `<button type="button" data-action="delete-budget" data-id="${current.id}" style="padding:10px 16px;font-size:13px;background:#fff;color:var(--warn);border:1px solid var(--warn);border-radius:10px;">예산 삭제</button>` : ""}
+            <button type="submit" class="btn-primary" style="flex:1;">저장</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+function renderPlanModal(modal) {
+  const data = modal.data;
+  const isNew = !data.id;
+  return `
+    <div class="modal-backdrop" data-action="close-modal">
+      <div class="modal-sheet" onclick="event.stopPropagation()">
+        <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
+          <h2 style="font-size:18px;font-weight:800;margin:0;">${isNew ? "계획 지출 추가" : "계획 지출 수정"}</h2>
+          <button data-action="close-modal" style="background:none;border:none;color:var(--muted);font-size:16px;">✕</button>
+        </div>
+        <form id="plan-form" style="display:flex;flex-direction:column;gap:12px;">
+          <div><div class="field-label">제목</div><input class="input" name="title" required value="${esc(data.title || "")}" placeholder="예: 휴대폰 요금"></div>
+          <div><div class="field-label">예정 금액 (원)</div><input class="input mono" type="text" inputmode="numeric" name="amount" required value="${data.amount ? won(data.amount) : ""}" placeholder="0"></div>
+          <div><div class="field-label">계좌</div><select class="input" name="account_id" required>${state.accounts.map((a)=>`<option value="${a.id}" ${data.account_id===a.id?"selected":""}>${esc(a.name)}</option>`).join("")}</select></div>
+          <div><div class="field-label">지출 예정일</div><input class="input" type="date" name="planned_date" required value="${data.planned_date || getDefaultPlanDate()}"></div>
+          <div><div class="field-label">내용 (메모)</div><textarea class="input" name="memo" rows="2" placeholder="선택 입력">${esc(data.memo || "")}</textarea></div>
+          <div style="font-size:11px;color:var(--muted);line-height:1.5;">계획 지출은 실제 지출 합계에 포함되지 않아요. 결제 후에는 실제 지출을 등록하고 이 계획을 삭제해 주세요.</div>
+          <div style="display:flex;gap:8px;margin-top:6px;">
+            ${!isNew ? `<button type="button" data-action="delete-plan" data-id="${data.id}" style="padding:10px 16px;font-size:13px;background:#fff;color:var(--warn);border:1px solid var(--warn);border-radius:10px;">삭제</button>` : ""}
+            <button type="submit" class="btn-primary" style="flex:1;">저장</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
 function renderDayModal(modal, md) {
   const { dateStr, items } = modal;
   const total = items.reduce((s,e) => s + Number(e.amount), 0);
@@ -744,12 +983,16 @@ function renderDayModal(modal, md) {
 function bindAppEvents() {
   document.querySelectorAll("[data-action]").forEach((el) => {
     const action = el.dataset.action;
-    if (el.tagName === "FORM" || el.tagName === "SELECT") return; // 폼/셀렉트는 아래에서 별도 처리
+    if (el.tagName === "FORM" || el.tagName === "SELECT" || el.tagName === "INPUT") return; // 입력요소는 change 처리
     el.addEventListener("click", (e) => handleAction(action, el, e));
   });
-  document.querySelectorAll("select[data-action]").forEach((el) => {
+  document.querySelectorAll("select[data-action], input[data-action]").forEach((el) => {
     el.addEventListener("change", (e) => handleAction(el.dataset.action, el, e));
   });
+  const budgetForm = document.getElementById("budget-form");
+  if (budgetForm) budgetForm.addEventListener("submit", onSubmitBudget);
+  const planForm = document.getElementById("plan-form");
+  if (planForm) planForm.addEventListener("submit", onSubmitPlan);
 
   const expenseForm = document.getElementById("expense-form");
   if (expenseForm) {
@@ -861,6 +1104,37 @@ async function handleAction(action, el, e) {
     }
   }
   else if (action === "set-groupby") { state.groupBy = el.dataset.groupby; state.filterId = "all"; state.filterPickerOpen = false; render(); }
+  else if (action === "navigate-tag") { state.tab = "list"; state.groupBy = "tag"; state.filterId = el.dataset.id; state.filterPickerOpen = false; render(); }
+  else if (action === "regret-period") { state.regretPeriod = el.value; render(); }
+  else if (action === "regret-tag") { state.regretTagId = el.value; render(); }
+  else if (action === "regret-start") { state.regretStart = el.value; render(); }
+  else if (action === "regret-end") { state.regretEnd = el.value; render(); }
+  else if (action === "open-budget") {
+    if (!state.planningReady) { alert("Supabase SQL Editor에서 supabase-budget-plans.sql을 먼저 실행해 주세요."); return; }
+    state.modal = { type:"budget", accountId:el.dataset.id }; render();
+  }
+  else if (action === "open-plan") {
+    if (!state.planningReady) { alert("Supabase SQL Editor에서 supabase-budget-plans.sql을 먼저 실행해 주세요."); return; }
+    state.modal = { type:"plan", data:{ title:"", amount:"", account_id:el.dataset.id, planned_date:getDefaultPlanDate(), memo:"" } }; render();
+  }
+  else if (action === "open-plan-edit") {
+    const item = state.plans.find((p) => p.id === el.dataset.id);
+    if (item) { state.modal = { type:"plan", data:{...item} }; render(); }
+  }
+  else if (action === "delete-budget") {
+    if (!confirm("이 달의 계좌 예산을 삭제할까요?")) return;
+    const { error } = await supabase.from("account_budgets").delete().eq("id", el.dataset.id);
+    if (error) { alert("예산 삭제 실패: " + error.message); return; }
+    state.budgets = state.budgets.filter((b)=>b.id !== el.dataset.id);
+    state.modal = null; render();
+  }
+  else if (action === "delete-plan") {
+    if (!confirm("계획 지출을 삭제할까요?")) return;
+    const { error } = await supabase.from("planned_expenses").delete().eq("id", el.dataset.id);
+    if (error) { alert("계획 삭제 실패: " + error.message); return; }
+    state.plans = state.plans.filter((p)=>p.id !== el.dataset.id);
+    state.modal = null; render();
+  }
   else if (action === "toggle-filter-picker") { state.filterPickerOpen = !state.filterPickerOpen; render(); }
   else if (action === "select-filter-option") { state.filterId = el.dataset.id; state.filterPickerOpen = false; render(); }
   else if (action === "set-filter-direct") { state.filterId = el.dataset.id; render(); }
@@ -884,16 +1158,19 @@ async function handleAction(action, el, e) {
     await supabase.auth.signOut();
   }
   else if (action === "toggle-tag-picker") {
+    syncFormIntoModalData();
     state.modal.tagPickerOpen = !state.modal.tagPickerOpen;
     render();
   }
   else if (action === "toggle-tag-expand") {
+    syncFormIntoModalData();
     const id = el.dataset.id;
     const cur = state.modal.expandedTagIds || [];
     state.modal.expandedTagIds = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
     render();
   }
   else if (action === "toggle-tag" || action === "unselect-tag") {
+    syncFormIntoModalData();
     const id = el.dataset.id;
     const cur = state.modal.data.tag_ids || [];
     state.modal.data.tag_ids = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
@@ -901,6 +1178,42 @@ async function handleAction(action, el, e) {
     const f = document.getElementById("expense-form");
     if (f) saveDraftFromForm(f);
   }
+}
+
+async function onSubmitBudget(e) {
+  e.preventDefault();
+  if (!state.planningReady) return;
+  const md = getMonthData();
+  const amount = Number(String(new FormData(e.target).get("amount")||"").replace(/[^0-9]/g,""));
+  if (!Number.isSafeInteger(amount) || amount <= 0) { alert("예산을 1원 이상 입력해 주세요."); return; }
+  const account_id = state.modal.accountId;
+  const month = `${md.year}-${String(md.month+1).padStart(2,"0")}-01`;
+  const payload = { user_id:state.session.user.id, account_id, month, amount };
+  const { data, error } = await supabase.from("account_budgets")
+    .upsert(payload, { onConflict:"user_id,account_id,month" }).select().single();
+  if (error || !data) { alert("예산 저장 실패: " + (error?.message || "알 수 없는 오류")); return; }
+  state.budgets = [...state.budgets.filter((b)=>!(b.account_id===account_id && b.month===month)),data];
+  state.modal = null; render();
+}
+async function onSubmitPlan(e) {
+  e.preventDefault();
+  if (!state.planningReady) return;
+  const fd = new FormData(e.target);
+  const amount = Number(String(fd.get("amount")||"").replace(/[^0-9]/g,""));
+  const title = String(fd.get("title") || "").trim();
+  if (!title || !Number.isSafeInteger(amount) || amount <= 0) { alert("제목과 1원 이상의 금액을 입력해 주세요."); return; }
+  const payload = {
+    title, amount, account_id:fd.get("account_id"),
+    planned_date:fd.get("planned_date"), memo:fd.get("memo") || "",
+  };
+  const editId = state.modal.data.id;
+  if (!editId) payload.user_id = state.session.user.id;
+  const result = editId
+    ? await supabase.from("planned_expenses").update(payload).eq("id",editId).select().single()
+    : await supabase.from("planned_expenses").insert(payload).select().single();
+  if (result.error || !result.data) { alert("계획 지출 저장 실패: " + (result.error?.message || "알 수 없는 오류")); return; }
+  state.plans = editId ? state.plans.map((p)=>p.id===editId?result.data:p) : [...state.plans,result.data];
+  state.modal = null; render();
 }
 
 async function onSubmitExpense(e) {
@@ -975,7 +1288,7 @@ async function init() {
   supabase.auth.onAuthStateChange(async (_event, session) => {
     state.session = session;
     if (session) { state.loading = true; render(); await loadAll(); restoreDraftIfAny(); }
-    else { state.accounts = []; state.tags = []; state.expenses = []; }
+    else { state.accounts = []; state.tags = []; state.expenses = []; state.budgets = []; state.plans = []; state.planningReady = false; state.modal = null; }
     state.loading = false;
     render();
   });
