@@ -347,11 +347,13 @@ function renderDashboard(md) {
     .map((t) => ({ ...t, total: getTagTotal(t.id, md.monthExpenses) }))
     .sort((a,b) => b.total - a.total);
   const topTag = parentTags[0];
+  const budgetList = md.accountTotals.map((a) => getAccountBudget(a.id, md)).filter(Boolean);
+  const totalBudget = budgetList.reduce((sum, b) => sum + Number(b.amount), 0);
   return `
     <div style="margin-top:8px;padding-bottom:20px;border-bottom:1px solid var(--border);">
       <div style="font-size:11.5px;color:var(--muted);font-weight:700;">이번 달 총 지출</div>
       <div class="mono" style="font-size:38px;font-weight:800;margin-top:6px;color:var(--brand);letter-spacing:-.02em;">₩${won(md.monthTotal)}</div>
-      <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-weight:600;">${md.monthExpenses.length}건 기록됨</div>
+      <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-weight:600;">${md.monthExpenses.length}건 기록됨 · 총 예산 ${budgetList.length ? `<span class="mono">₩${won(totalBudget)}</span>` : "미설정"}</div>
     </div>
 
     <div style="display:flex;align-items:center;gap:8px;margin:28px 0 12px;">
